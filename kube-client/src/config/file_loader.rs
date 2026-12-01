@@ -129,19 +129,55 @@ impl ConfigLoader {
         }
     }
 
-    pub fn proxy_url(&self) -> Result<Option<http::Uri>, KubeconfigError> {
+    pub fn proxy_url(&self, cluster_url: &http::Uri) -> Result<Option<http::Uri>, KubeconfigError> {
         let nonempty = |o: Option<String>| o.filter(|s| !s.is_empty());
 
-        if let Some(proxy) = nonempty(self.cluster.proxy_url.clone())
-            .or_else(|| nonempty(std::env::var("HTTPS_PROXY").ok()))
-            .or_else(|| nonempty(std::env::var("https_proxy").ok()))
-        {
-            Ok(Some(
+        if let Some(proxy) = nonempty(self.cluster.proxy_url.clone()) {
+            return Ok(Some(
                 proxy
                     .parse::<http::Uri>()
                     .map_err(KubeconfigError::ParseProxyUrl)?,
-            ))
-        } else {
+            ));
+        }
+
+        #[cfg(any(feature = "http-proxy", feature = "socks5"))]
+        {
+            use hyper_util::client::proxy::matcher::Matcher;
+
+            let Some(intercept) = Matcher::from_system().intercept(cluster_url) else {
+                return Ok(None);
+            };
+
+            if intercept.basic_auth().is_none() {
+                return Ok(Some(intercept.uri().clone()));
+            }
+
+            // `Intercept::uri` has no `user:pass@` part, but `with_proxy_basic_auth` reads basic 
+            // auth from the URI. Take the proxy URL from the variable instead.
+            let env = |names: [&str; 2]| names.into_iter().find_map(|name| std::env::var(name).ok());
+            let scheme_proxy = match cluster_url.scheme_str() {
+                Some("https") => env(["HTTPS_PROXY", "https_proxy"]),
+                Some("http") => env(["HTTP_PROXY", "http_proxy"]),
+                _ => None,
+            };
+            let selected = intercept.uri().authority().map(|authority| authority.as_str());
+
+            Ok(scheme_proxy
+                .into_iter()
+                .chain(env(["ALL_PROXY", "all_proxy"]))
+                .find_map(|proxy| {
+                    let uri = match proxy.parse::<http::Uri>().ok()? {
+                        uri if uri.scheme().is_some() => uri,
+                        _ => format!("http://{proxy}").parse().ok()?,
+                    };
+                    let host_port = uri.authority()?.as_str().rsplit_once('@')?.1;
+                    (Some(host_port) == selected).then_some(uri)
+                }))
+        }
+
+        #[cfg(not(any(feature = "http-proxy", feature = "socks5")))]
+        {
+            let _ = cluster_url;
             Ok(None)
         }
     }
