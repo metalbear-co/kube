@@ -324,6 +324,8 @@ impl Config {
         let accept_invalid_certs = loader.cluster.insecure_skip_tls_verify.unwrap_or(false);
         let disable_compression = loader.cluster.disable_compression.unwrap_or(false);
 
+        let proxy_url = loader.proxy_url(&cluster_url)?;
+
         let mut root_cert = None;
 
         if let Some(ca_bundle) = loader.ca_bundle()? {
@@ -340,7 +342,7 @@ impl Config {
             write_timeout: Some(DEFAULT_WRITE_TIMEOUT),
             accept_invalid_certs,
             disable_compression,
-            proxy_url: loader.proxy_url()?,
+            proxy_url,
             auth_info: loader.user,
             tls_server_name: loader.cluster.tls_server_name,
             headers: Vec::new(),
