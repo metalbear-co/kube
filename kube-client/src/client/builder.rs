@@ -410,3 +410,134 @@ mod tests {
         Ok(())
     }
 }
+
+/// One client build runs the kubeconfig's exec plugin once, whatever it needs from the answer.
+#[cfg(test)]
+mod exec_plugin_runs_tests {
+    use std::path::{Path, PathBuf};
+
+    use jiff::Timestamp;
+
+    use crate::{
+        Client, Config,
+        config::{ExecConfig, ExecInteractiveMode},
+    };
+
+    /// What the fake plugin prints, from `testdata/`.
+    enum Credential {
+        /// A bearer token with an expiry.
+        Token,
+        /// A client certificate and key, with an expiry.
+        Certificate,
+    }
+
+    /// The expiry both credential files carry.
+    const EXPIRATION: &str = "2099-01-01T00:00:00Z";
+
+    fn testdata() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/client/testdata")
+    }
+
+    impl Credential {
+        fn file(&self) -> PathBuf {
+            testdata().join(match self {
+                Credential::Token => "exec_credential_token.json",
+                Credential::Certificate => "exec_credential_certificate.json",
+            })
+        }
+    }
+
+    /// A `Config` whose exec plugin appends a line to `runs` each time it runs.
+    fn config_with_counting_plugin(cluster_url: &str, runs: &Path, credential: Credential) -> Config {
+        let (command, mut args) = if cfg!(windows) {
+            (
+                testdata().join("count_exec_runs.cmd").display().to_string(),
+                vec![],
+            )
+        } else {
+            let script = testdata().join("count_exec_runs.sh").display().to_string();
+            ("sh".to_owned(), vec![script])
+        };
+        args.push(runs.display().to_string());
+        args.push(credential.file().display().to_string());
+
+        let mut config = Config::new(cluster_url.parse().expect("the test cluster URL is valid"));
+        config.auth_info.exec = Some(ExecConfig {
+            api_version: Some("client.authentication.k8s.io/v1".to_owned()),
+            command: Some(command),
+            args: Some(args),
+            interactive_mode: Some(ExecInteractiveMode::Never),
+            ..ExecConfig::default()
+        });
+        config
+    }
+
+    /// How many times the fake plugin ran: one line per run, no file if it never ran.
+    fn plugin_runs(runs: &Path) -> usize {
+        match std::fs::read_to_string(runs) {
+            Ok(lines) => lines.lines().count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("failed to read the runs file {}: {error}", runs.display()),
+        }
+    }
+
+    /// A token answer feeds the auth layer, the TLS setup and the client's expiry from one run.
+    #[tokio::test]
+    async fn a_client_build_runs_the_exec_plugin_once() {
+        let dir = tempfile::tempdir().expect("a temp dir for the runs file");
+        let runs = dir.path().join("runs");
+        let config = config_with_counting_plugin("http://127.0.0.1:1", &runs, Credential::Token);
+
+        Client::try_from(config).expect("the client builds from the plugin's token");
+
+        assert_eq!(
+            plugin_runs(&runs),
+            1,
+            "one client build needs the plugin's answer once"
+        );
+    }
+
+    /// A certificate answer gives the TLS identity and the client's expiry from the same run.
+    #[tokio::test]
+    async fn a_certificate_from_the_exec_plugin_comes_from_one_run() {
+        let dir = tempfile::tempdir().expect("a temp dir for the runs file");
+        let runs = dir.path().join("runs");
+        let config = config_with_counting_plugin("http://127.0.0.1:1", &runs, Credential::Certificate);
+
+        let client = Client::try_from(config).expect("the client builds from the plugin's certificate");
+
+        assert_eq!(
+            plugin_runs(&runs),
+            1,
+            "the identity and its expiry must come from one answer, not two"
+        );
+        let expiration: Timestamp = EXPIRATION.parse().expect("the fixture expiry is a timestamp");
+        assert_eq!(
+            client.valid_until(),
+            &Some(expiration),
+            "the client expires with the certificate the plugin returned"
+        );
+    }
+
+    /// Behind an `https://` proxy, the proxy's TLS connector reuses the same answer.
+    #[cfg(all(feature = "http-proxy", any(feature = "rustls-tls", feature = "openssl-tls")))]
+    #[tokio::test]
+    async fn an_https_proxy_reuses_the_exec_plugin_answer() {
+        let dir = tempfile::tempdir().expect("a temp dir for the runs file");
+        let runs = dir.path().join("runs");
+        let mut config = config_with_counting_plugin("http://127.0.0.1:1", &runs, Credential::Token);
+        config.proxy_url = Some(
+            "https://127.0.0.1:2"
+                .parse()
+                .expect("the test proxy URL is valid"),
+        );
+
+        Client::try_from(config).expect("the client builds behind the proxy");
+
+        assert_eq!(
+            plugin_runs(&runs),
+            1,
+            "the proxy's TLS setup must not run the plugin again"
+        );
+    }
+}
