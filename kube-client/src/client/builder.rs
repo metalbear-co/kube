@@ -18,7 +18,10 @@ use tower_http::{ServiceExt as _, classify::ServerErrorsFailureClass, trace::Tra
 use tracing::Span;
 
 use super::body::Body;
-use crate::{Client, Config, Error, Result, client::{ConfigExt, retry::RetryPolicy}};
+use crate::{
+    Client, Config, Error, Result,
+    client::{ConfigExt, auth::Auth, retry::RetryPolicy},
+};
 
 /// HTTP body of a dynamic backing type.
 ///
@@ -139,7 +142,8 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
                         proxy_url.clone(),
                         connector,
                     );
-                    make_generic_builder(connector, config)
+                    let auth = config.resolve_auth()?;
+                    make_generic_builder(connector, config, auth)
                 }
 
                 #[cfg(not(feature = "socks5"))]
@@ -156,7 +160,8 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
                         hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_url.clone(), connector);
                     let connector = with_proxy_basic_auth(proxy_url, connector);
 
-                    make_generic_builder(connector, config)
+                    let auth = config.resolve_auth()?;
+                    make_generic_builder(connector, config, auth)
                 }
 
                 #[cfg(not(feature = "http-proxy"))]
@@ -169,16 +174,21 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
             Some(proxy_url) if proxy_url.scheme_str() == Some("https") => {
                 #[cfg(all(feature = "http-proxy", any(feature = "rustls-tls", feature = "openssl-tls")))]
                 {
+                    // The proxy's TLS connector presents the same exec identity as the cluster's.
+                    let auth = config.resolve_auth()?;
+                    let (exec_identity, _) = auth.exec_identity_pem();
                     #[cfg(feature = "rustls-tls")]
-                    let proxy_connector = config.rustls_https_connector_with_connector(connector)?;
+                    let proxy_connector =
+                        config.rustls_https_connector_with_identity(connector, exec_identity)?;
                     #[cfg(all(not(feature = "rustls-tls"), feature = "openssl-tls"))]
-                    let proxy_connector = config.openssl_https_connector_with_connector(connector)?;
+                    let proxy_connector =
+                        config.openssl_https_connector_with_identity(connector, exec_identity)?;
 
                     let connector =
                         hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_url.clone(), proxy_connector);
                     let connector = with_proxy_basic_auth(proxy_url, connector);
 
-                    make_generic_builder(connector, config)
+                    make_generic_builder(connector, config, auth)
                 }
 
                 #[cfg(all(feature = "http-proxy", not(any(feature = "rustls-tls", feature = "openssl-tls"))))]
@@ -195,14 +205,24 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
                 proxy_url: proxy_url.clone(),
             }),
 
-            None => make_generic_builder(connector, config),
+            None => {
+                let auth = config.resolve_auth()?;
+                make_generic_builder(connector, config, auth)
+            }
         }
     }
 }
 
 /// Helper function for implementation of [`TryFrom<Config>`] for [`ClientBuilder`].
 /// Ignores [`Config::proxy_url`], which at this point is already handled.
-fn make_generic_builder<H>(connector: H, config: Config) -> Result<ClientBuilder<GenericService>, Error>
+///
+/// `auth` is [`Config::auth_info`], resolved once by the caller. The auth layer, the TLS client
+/// identity and the client's expiry all come from it, so an exec plugin runs once per build.
+fn make_generic_builder<H>(
+    connector: H,
+    config: Config,
+    auth: Auth,
+) -> Result<ClientBuilder<GenericService>, Error>
 where
     H: 'static + Clone + Send + Sync + Service<http::Uri>,
     H::Response: 'static + Connection + Read + Write + Send + Unpin,
@@ -210,7 +230,8 @@ where
     H::Error: 'static + Send + Sync + std::error::Error,
 {
     let default_ns = config.default_namespace.clone();
-    let auth_layer = config.auth_layer()?;
+    let (exec_identity, expiration) = auth.exec_identity_pem();
+    let auth_layer = auth.into_layer();
 
     let client: hyper_util::client::legacy::Client<_, Body> = {
         // Current TLS feature precedence when more than one are set:
@@ -219,9 +240,12 @@ where
         // Create a custom client to use something else.
         // If TLS features are not enabled, http connector will be used.
         #[cfg(feature = "rustls-tls")]
-        let connector = config.rustls_https_connector_with_connector(connector)?;
+        let connector = config.rustls_https_connector_with_identity(connector, exec_identity)?;
         #[cfg(all(not(feature = "rustls-tls"), feature = "openssl-tls"))]
-        let connector = config.openssl_https_connector_with_connector(connector)?;
+        let connector = config.openssl_https_connector_with_identity(connector, exec_identity)?;
+        // Without a TLS stack there is no handshake to present the identity in.
+        #[cfg(all(not(feature = "rustls-tls"), not(feature = "openssl-tls")))]
+        let _ = exec_identity;
         #[cfg(all(not(feature = "rustls-tls"), not(feature = "openssl-tls")))]
         if config.cluster_url.scheme() == Some(&http::uri::Scheme::HTTPS) {
             // no tls stack situation only works with http scheme
@@ -307,8 +331,6 @@ where
         .map_err(BoxError::from)
         .service(client);
 
-    let (_, expiration) = config.exec_identity_pem();
-
     let client = ClientBuilder::new(
         service
             .map_response_body(|body| {
@@ -372,7 +394,7 @@ mod tests {
 
         // confirm gzip echoed back with default config
         let config = Config { ..Config::new(uri) };
-        let client = make_generic_builder(HttpConnector::new(), config.clone())?.build();
+        let client = make_generic_builder(HttpConnector::new(), config.clone(), Auth::None)?.build();
         let response = client.request_text(http::Request::default()).await?;
         assert_eq!(&response, "gzip");
 
@@ -381,7 +403,7 @@ mod tests {
             disable_compression: true,
             ..config
         };
-        let client = make_generic_builder(HttpConnector::new(), config)?.build();
+        let client = make_generic_builder(HttpConnector::new(), config, Auth::None)?.build();
         let response = client.request_text(http::Request::default()).await?;
         assert_eq!(&response, "");
 

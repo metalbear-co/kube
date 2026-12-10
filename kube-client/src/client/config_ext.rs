@@ -346,19 +346,7 @@ impl ConfigExt for Config {
     }
 
     fn auth_layer(&self) -> Result<Option<AuthLayer>> {
-        Ok(match Auth::try_from(&self.auth_info).map_err(Error::Auth)? {
-            Auth::None => None,
-            Auth::Basic(user, pass) => Some(AuthLayer(Either::Left(
-                AddAuthorizationLayer::basic(&user, pass.expose_secret()).as_sensitive(true),
-            ))),
-            Auth::Bearer(token) => Some(AuthLayer(Either::Left(
-                AddAuthorizationLayer::bearer(token.expose_secret()).as_sensitive(true),
-            ))),
-            Auth::RefreshableToken(refreshable) => {
-                Some(AuthLayer(Either::Right(AsyncFilterLayer::new(refreshable))))
-            }
-            Auth::Certificate(_client_certificate_data, _client_key_data, _) => None,
-        })
+        Ok(self.resolve_auth()?.into_layer())
     }
 
     fn extra_headers_layer(&self) -> Result<ExtraHeadersLayer> {
@@ -388,7 +376,63 @@ impl ConfigExt for Config {
 
     #[cfg(feature = "rustls-tls")]
     fn rustls_client_config(&self) -> Result<rustls::ClientConfig> {
-        let identity = match self.exec_identity_pem().0 {
+        self.rustls_client_config_with_identity(self.exec_identity_pem().0)
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    fn rustls_https_connector(&self) -> Result<hyper_rustls::HttpsConnector<HttpConnector>> {
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        self.rustls_https_connector_with_connector(connector)
+    }
+
+    #[cfg(feature = "rustls-tls")]
+    fn rustls_https_connector_with_connector<H>(
+        &self,
+        connector: H,
+    ) -> Result<hyper_rustls::HttpsConnector<H>> {
+        self.rustls_https_connector_with_identity(connector, self.exec_identity_pem().0)
+    }
+
+    #[cfg(feature = "openssl-tls")]
+    fn openssl_ssl_connector_builder(&self) -> Result<openssl::ssl::SslConnectorBuilder> {
+        self.openssl_ssl_connector_builder_with_identity(self.exec_identity_pem().0)
+    }
+
+    #[cfg(feature = "openssl-tls")]
+    fn openssl_https_connector(
+        &self,
+    ) -> Result<hyper_openssl::client::legacy::HttpsConnector<HttpConnector>> {
+        let mut connector = HttpConnector::new();
+        connector.enforce_http(false);
+        self.openssl_https_connector_with_connector(connector)
+    }
+
+    #[cfg(feature = "openssl-tls")]
+    fn openssl_https_connector_with_connector<H>(
+        &self,
+        connector: H,
+    ) -> Result<hyper_openssl::client::legacy::HttpsConnector<H>>
+    where
+        H: tower::Service<http::Uri> + Send,
+        H::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+        H::Future: Send + 'static,
+        H::Response: Read + Write + hyper_util::client::legacy::connect::Connection + Unpin,
+    {
+        self.openssl_https_connector_with_identity(connector, self.exec_identity_pem().0)
+    }
+}
+
+/// The TLS parts of [`ConfigExt`], with the exec plugin's identity passed in. A client build
+/// resolves the auth once and hands the identity to these, instead of running the plugin again.
+impl Config {
+    /// [`ConfigExt::rustls_client_config`] with the exec plugin's identity already resolved.
+    #[cfg(feature = "rustls-tls")]
+    pub(crate) fn rustls_client_config_with_identity(
+        &self,
+        exec_identity: Option<Vec<u8>>,
+    ) -> Result<rustls::ClientConfig> {
+        let identity = match exec_identity {
             Some(identity) => Some(identity),
             None => self.identity_pem()?,
         };
@@ -415,23 +459,19 @@ impl ConfigExt for Config {
         Ok(config)
     }
 
+    /// [`ConfigExt::rustls_https_connector_with_connector`] with the exec plugin's identity
+    /// already resolved.
     #[cfg(feature = "rustls-tls")]
-    fn rustls_https_connector(&self) -> Result<hyper_rustls::HttpsConnector<HttpConnector>> {
-        let mut connector = HttpConnector::new();
-        connector.enforce_http(false);
-        self.rustls_https_connector_with_connector(connector)
-    }
-
-    #[cfg(feature = "rustls-tls")]
-    fn rustls_https_connector_with_connector<H>(
+    pub(crate) fn rustls_https_connector_with_identity<H>(
         &self,
         connector: H,
+        exec_identity: Option<Vec<u8>>,
     ) -> Result<hyper_rustls::HttpsConnector<H>> {
         use hyper_rustls::FixedServerNameResolver;
 
         use crate::client::tls::rustls_tls;
 
-        let rustls_config = self.rustls_client_config()?;
+        let rustls_config = self.rustls_client_config_with_identity(exec_identity)?;
         let mut builder = hyper_rustls::HttpsConnectorBuilder::new()
             .with_tls_config(rustls_config)
             .https_or_http();
@@ -446,9 +486,14 @@ impl ConfigExt for Config {
         Ok(builder.enable_http1().wrap_connector(connector))
     }
 
+    /// [`ConfigExt::openssl_ssl_connector_builder`] with the exec plugin's identity already
+    /// resolved.
     #[cfg(feature = "openssl-tls")]
-    fn openssl_ssl_connector_builder(&self) -> Result<openssl::ssl::SslConnectorBuilder> {
-        let identity = match self.exec_identity_pem().0 {
+    pub(crate) fn openssl_ssl_connector_builder_with_identity(
+        &self,
+        exec_identity: Option<Vec<u8>>,
+    ) -> Result<openssl::ssl::SslConnectorBuilder> {
+        let identity = match exec_identity {
             Some(identity) => Some(identity),
             None => self.identity_pem()?,
         };
@@ -459,19 +504,13 @@ impl ConfigExt for Config {
             .map_err(|e| Error::OpensslTls(tls::openssl_tls::Error::CreateSslConnector(e)))
     }
 
+    /// [`ConfigExt::openssl_https_connector_with_connector`] with the exec plugin's identity
+    /// already resolved.
     #[cfg(feature = "openssl-tls")]
-    fn openssl_https_connector(
-        &self,
-    ) -> Result<hyper_openssl::client::legacy::HttpsConnector<HttpConnector>> {
-        let mut connector = HttpConnector::new();
-        connector.enforce_http(false);
-        self.openssl_https_connector_with_connector(connector)
-    }
-
-    #[cfg(feature = "openssl-tls")]
-    fn openssl_https_connector_with_connector<H>(
+    pub(crate) fn openssl_https_connector_with_identity<H>(
         &self,
         connector: H,
+        exec_identity: Option<Vec<u8>>,
     ) -> Result<hyper_openssl::client::legacy::HttpsConnector<H>>
     where
         H: tower::Service<http::Uri> + Send,
@@ -481,7 +520,7 @@ impl ConfigExt for Config {
     {
         let mut https = hyper_openssl::client::legacy::HttpsConnector::with_connector(
             connector,
-            self.openssl_ssl_connector_builder()?,
+            self.openssl_ssl_connector_builder_with_identity(exec_identity)?,
         )
         .map_err(|e| Error::OpensslTls(tls::openssl_tls::Error::CreateHttpsConnector(e)))?;
         // OpenSSL has no server-name-resolver hook, so unlike rustls we apply tls_server_name in
@@ -520,20 +559,59 @@ impl ConfigExt for Config {
 }
 
 impl Config {
+    /// Resolves [`Config::auth_info`] into the credentials requests carry.
+    ///
+    /// With an exec plugin, every call runs the plugin, so a client build calls this once and
+    /// takes the auth layer, the TLS identity and the client's expiry from the one result.
+    pub(crate) fn resolve_auth(&self) -> Result<Auth> {
+        Auth::try_from(&self.auth_info).map_err(Error::Auth)
+    }
+
     // This is necessary to retrieve an identity when an exec plugin
     // returns a client certificate and key instead of a token.
     // This has be to be checked on TLS configuration vs tokens
     // which can be added in as an AuthLayer.
+    //
+    // Each call runs the exec plugin again. A client build resolves `Auth` once instead, and
+    // reads the identity from it with `Auth::exec_identity_pem`.
     pub(crate) fn exec_identity_pem(&self) -> (Option<Vec<u8>>, Option<Timestamp>) {
-        match Auth::try_from(&self.auth_info) {
-            Ok(Auth::Certificate(client_certificate_data, client_key_data, expiration)) => {
+        match self.resolve_auth() {
+            Ok(auth) => auth.exec_identity_pem(),
+            Err(_) => (None, None),
+        }
+    }
+}
+
+impl Auth {
+    /// The layer that adds this auth's `Authorization` header, if it has one.
+    pub(crate) fn into_layer(self) -> Option<AuthLayer> {
+        match self {
+            Auth::None => None,
+            Auth::Basic(user, pass) => Some(AuthLayer(Either::Left(
+                AddAuthorizationLayer::basic(&user, pass.expose_secret()).as_sensitive(true),
+            ))),
+            Auth::Bearer(token) => Some(AuthLayer(Either::Left(
+                AddAuthorizationLayer::bearer(token.expose_secret()).as_sensitive(true),
+            ))),
+            Auth::RefreshableToken(refreshable) => {
+                Some(AuthLayer(Either::Right(AsyncFilterLayer::new(refreshable))))
+            }
+            Auth::Certificate(_client_certificate_data, _client_key_data, _) => None,
+        }
+    }
+
+    /// The client certificate and key an exec plugin returned, as one PEM buffer, with the
+    /// expiry it gave. `(None, None)` for any other kind of auth.
+    pub(crate) fn exec_identity_pem(&self) -> (Option<Vec<u8>>, Option<Timestamp>) {
+        match self {
+            Auth::Certificate(client_certificate_data, client_key_data, expiration) => {
                 const NEW_LINE: u8 = b'\n';
 
                 let mut buffer = client_key_data.expose_secret().as_bytes().to_vec();
                 buffer.push(NEW_LINE);
                 buffer.extend_from_slice(client_certificate_data.as_bytes());
                 buffer.push(NEW_LINE);
-                (Some(buffer), expiration)
+                (Some(buffer), *expiration)
             }
             _ => (None, None),
         }
