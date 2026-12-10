@@ -18,7 +18,10 @@ use tower_http::{ServiceExt as _, classify::ServerErrorsFailureClass, trace::Tra
 use tracing::Span;
 
 use super::body::Body;
-use crate::{Client, Config, Error, Result, client::{ConfigExt, retry::RetryPolicy}};
+use crate::{
+    Client, Config, Error, Result,
+    client::{ConfigExt, auth::Auth, retry::RetryPolicy},
+};
 
 /// HTTP body of a dynamic backing type.
 ///
@@ -139,7 +142,8 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
                         proxy_url.clone(),
                         connector,
                     );
-                    make_generic_builder(connector, config)
+                    let auth = config.resolve_auth()?;
+                    make_generic_builder(connector, config, auth)
                 }
 
                 #[cfg(not(feature = "socks5"))]
@@ -156,7 +160,8 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
                         hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_url.clone(), connector);
                     let connector = with_proxy_basic_auth(proxy_url, connector);
 
-                    make_generic_builder(connector, config)
+                    let auth = config.resolve_auth()?;
+                    make_generic_builder(connector, config, auth)
                 }
 
                 #[cfg(not(feature = "http-proxy"))]
@@ -169,16 +174,21 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
             Some(proxy_url) if proxy_url.scheme_str() == Some("https") => {
                 #[cfg(all(feature = "http-proxy", any(feature = "rustls-tls", feature = "openssl-tls")))]
                 {
+                    // The proxy's TLS connector presents the same exec identity as the cluster's.
+                    let auth = config.resolve_auth()?;
+                    let (exec_identity, _) = auth.exec_identity_pem();
                     #[cfg(feature = "rustls-tls")]
-                    let proxy_connector = config.rustls_https_connector_with_connector(connector)?;
+                    let proxy_connector =
+                        config.rustls_https_connector_with_identity(connector, exec_identity)?;
                     #[cfg(all(not(feature = "rustls-tls"), feature = "openssl-tls"))]
-                    let proxy_connector = config.openssl_https_connector_with_connector(connector)?;
+                    let proxy_connector =
+                        config.openssl_https_connector_with_identity(connector, exec_identity)?;
 
                     let connector =
                         hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_url.clone(), proxy_connector);
                     let connector = with_proxy_basic_auth(proxy_url, connector);
 
-                    make_generic_builder(connector, config)
+                    make_generic_builder(connector, config, auth)
                 }
 
                 #[cfg(all(feature = "http-proxy", not(any(feature = "rustls-tls", feature = "openssl-tls"))))]
@@ -195,14 +205,24 @@ impl TryFrom<Config> for ClientBuilder<GenericService> {
                 proxy_url: proxy_url.clone(),
             }),
 
-            None => make_generic_builder(connector, config),
+            None => {
+                let auth = config.resolve_auth()?;
+                make_generic_builder(connector, config, auth)
+            }
         }
     }
 }
 
 /// Helper function for implementation of [`TryFrom<Config>`] for [`ClientBuilder`].
 /// Ignores [`Config::proxy_url`], which at this point is already handled.
-fn make_generic_builder<H>(connector: H, config: Config) -> Result<ClientBuilder<GenericService>, Error>
+///
+/// `auth` is [`Config::auth_info`], resolved once by the caller. The auth layer, the TLS client
+/// identity and the client's expiry all come from it, so an exec plugin runs once per build.
+fn make_generic_builder<H>(
+    connector: H,
+    config: Config,
+    auth: Auth,
+) -> Result<ClientBuilder<GenericService>, Error>
 where
     H: 'static + Clone + Send + Sync + Service<http::Uri>,
     H::Response: 'static + Connection + Read + Write + Send + Unpin,
@@ -210,7 +230,8 @@ where
     H::Error: 'static + Send + Sync + std::error::Error,
 {
     let default_ns = config.default_namespace.clone();
-    let auth_layer = config.auth_layer()?;
+    let (exec_identity, expiration) = auth.exec_identity_pem();
+    let auth_layer = auth.into_layer();
 
     let client: hyper_util::client::legacy::Client<_, Body> = {
         // Current TLS feature precedence when more than one are set:
@@ -219,9 +240,12 @@ where
         // Create a custom client to use something else.
         // If TLS features are not enabled, http connector will be used.
         #[cfg(feature = "rustls-tls")]
-        let connector = config.rustls_https_connector_with_connector(connector)?;
+        let connector = config.rustls_https_connector_with_identity(connector, exec_identity)?;
         #[cfg(all(not(feature = "rustls-tls"), feature = "openssl-tls"))]
-        let connector = config.openssl_https_connector_with_connector(connector)?;
+        let connector = config.openssl_https_connector_with_identity(connector, exec_identity)?;
+        // Without a TLS stack there is no handshake to present the identity in.
+        #[cfg(all(not(feature = "rustls-tls"), not(feature = "openssl-tls")))]
+        let _ = exec_identity;
         #[cfg(all(not(feature = "rustls-tls"), not(feature = "openssl-tls")))]
         if config.cluster_url.scheme() == Some(&http::uri::Scheme::HTTPS) {
             // no tls stack situation only works with http scheme
@@ -307,8 +331,6 @@ where
         .map_err(BoxError::from)
         .service(client);
 
-    let (_, expiration) = config.exec_identity_pem();
-
     let client = ClientBuilder::new(
         service
             .map_response_body(|body| {
@@ -372,7 +394,7 @@ mod tests {
 
         // confirm gzip echoed back with default config
         let config = Config { ..Config::new(uri) };
-        let client = make_generic_builder(HttpConnector::new(), config.clone())?.build();
+        let client = make_generic_builder(HttpConnector::new(), config.clone(), Auth::None)?.build();
         let response = client.request_text(http::Request::default()).await?;
         assert_eq!(&response, "gzip");
 
@@ -381,10 +403,141 @@ mod tests {
             disable_compression: true,
             ..config
         };
-        let client = make_generic_builder(HttpConnector::new(), config)?.build();
+        let client = make_generic_builder(HttpConnector::new(), config, Auth::None)?.build();
         let response = client.request_text(http::Request::default()).await?;
         assert_eq!(&response, "");
 
         Ok(())
+    }
+}
+
+/// One client build runs the kubeconfig's exec plugin once, whatever it needs from the answer.
+#[cfg(test)]
+mod exec_plugin_runs_tests {
+    use std::path::{Path, PathBuf};
+
+    use jiff::Timestamp;
+
+    use crate::{
+        Client, Config,
+        config::{ExecConfig, ExecInteractiveMode},
+    };
+
+    /// What the fake plugin prints, from `testdata/`.
+    enum Credential {
+        /// A bearer token with an expiry.
+        Token,
+        /// A client certificate and key, with an expiry.
+        Certificate,
+    }
+
+    /// The expiry both credential files carry.
+    const EXPIRATION: &str = "2099-01-01T00:00:00Z";
+
+    fn testdata() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/client/testdata")
+    }
+
+    impl Credential {
+        fn file(&self) -> PathBuf {
+            testdata().join(match self {
+                Credential::Token => "exec_credential_token.json",
+                Credential::Certificate => "exec_credential_certificate.json",
+            })
+        }
+    }
+
+    /// A `Config` whose exec plugin appends a line to `runs` each time it runs.
+    fn config_with_counting_plugin(cluster_url: &str, runs: &Path, credential: Credential) -> Config {
+        let (command, mut args) = if cfg!(windows) {
+            (
+                testdata().join("count_exec_runs.cmd").display().to_string(),
+                vec![],
+            )
+        } else {
+            let script = testdata().join("count_exec_runs.sh").display().to_string();
+            ("sh".to_owned(), vec![script])
+        };
+        args.push(runs.display().to_string());
+        args.push(credential.file().display().to_string());
+
+        let mut config = Config::new(cluster_url.parse().expect("the test cluster URL is valid"));
+        config.auth_info.exec = Some(ExecConfig {
+            api_version: Some("client.authentication.k8s.io/v1".to_owned()),
+            command: Some(command),
+            args: Some(args),
+            interactive_mode: Some(ExecInteractiveMode::Never),
+            ..ExecConfig::default()
+        });
+        config
+    }
+
+    /// How many times the fake plugin ran: one line per run, no file if it never ran.
+    fn plugin_runs(runs: &Path) -> usize {
+        match std::fs::read_to_string(runs) {
+            Ok(lines) => lines.lines().count(),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => 0,
+            Err(error) => panic!("failed to read the runs file {}: {error}", runs.display()),
+        }
+    }
+
+    /// A token answer feeds the auth layer, the TLS setup and the client's expiry from one run.
+    #[tokio::test]
+    async fn a_client_build_runs_the_exec_plugin_once() {
+        let dir = tempfile::tempdir().expect("a temp dir for the runs file");
+        let runs = dir.path().join("runs");
+        let config = config_with_counting_plugin("http://127.0.0.1:1", &runs, Credential::Token);
+
+        Client::try_from(config).expect("the client builds from the plugin's token");
+
+        assert_eq!(
+            plugin_runs(&runs),
+            1,
+            "one client build needs the plugin's answer once"
+        );
+    }
+
+    /// A certificate answer gives the TLS identity and the client's expiry from the same run.
+    #[tokio::test]
+    async fn a_certificate_from_the_exec_plugin_comes_from_one_run() {
+        let dir = tempfile::tempdir().expect("a temp dir for the runs file");
+        let runs = dir.path().join("runs");
+        let config = config_with_counting_plugin("http://127.0.0.1:1", &runs, Credential::Certificate);
+
+        let client = Client::try_from(config).expect("the client builds from the plugin's certificate");
+
+        assert_eq!(
+            plugin_runs(&runs),
+            1,
+            "the identity and its expiry must come from one answer, not two"
+        );
+        let expiration: Timestamp = EXPIRATION.parse().expect("the fixture expiry is a timestamp");
+        assert_eq!(
+            client.valid_until(),
+            &Some(expiration),
+            "the client expires with the certificate the plugin returned"
+        );
+    }
+
+    /// Behind an `https://` proxy, the proxy's TLS connector reuses the same answer.
+    #[cfg(all(feature = "http-proxy", any(feature = "rustls-tls", feature = "openssl-tls")))]
+    #[tokio::test]
+    async fn an_https_proxy_reuses_the_exec_plugin_answer() {
+        let dir = tempfile::tempdir().expect("a temp dir for the runs file");
+        let runs = dir.path().join("runs");
+        let mut config = config_with_counting_plugin("http://127.0.0.1:1", &runs, Credential::Token);
+        config.proxy_url = Some(
+            "https://127.0.0.1:2"
+                .parse()
+                .expect("the test proxy URL is valid"),
+        );
+
+        Client::try_from(config).expect("the client builds behind the proxy");
+
+        assert_eq!(
+            plugin_runs(&runs),
+            1,
+            "the proxy's TLS setup must not run the plugin again"
+        );
     }
 }
